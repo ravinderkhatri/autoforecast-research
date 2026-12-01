@@ -199,6 +199,43 @@ def test_shallow_fit_retains_native_volume_checkpoint_despite_stale_mount(
         )
 
 
+@pytest.mark.parametrize("version", [1, 2])
+def test_hpo_requires_native_volume_model_files_despite_stale_mount(volume, version):
+    from autoforecast.hpo import _require_trial_evidence
+
+    from provenance.lineage import directory_digest
+
+    root, client = volume
+    attempt = root / "attempt"
+    (attempt / "evaluation").mkdir(parents=True)
+    context = {"input": "frozen"}
+    fingerprint = hashlib.sha256((json.dumps(context, sort_keys=True) + "\n").encode()).hexdigest()
+    record = {"schema": f"autoforecast.external-trial.v{version}",
+              "test_metrics": "not_evaluated", "context": context}
+    windows = []
+    for index in range(version):
+        prefix = "" if version == 1 else f"windows/{index:04d}/"
+        model = attempt / prefix / "model"
+        forecast = attempt / prefix / "forecasts"
+        model.mkdir(parents=True)
+        forecast.mkdir()
+        client.values[str(model / "model.txt")] = b"retained model"
+        client.values[str(forecast / "part.parquet")] = b"retained forecasts"
+        assert list(model.rglob("*")) == []
+        window = {"model_path": prefix + "model", "model_sha256": directory_digest(model),
+                  "forecast": {"path": prefix + "forecasts"},
+                  "forecast_sha256": directory_digest(forecast, suffixes=(".parquet",))}
+        windows.append(window)
+    if version == 1:
+        record.update(model_sha256=windows[0]["model_sha256"],
+                      forecast_sha256=windows[0]["forecast_sha256"])
+    else:
+        record["windows"] = windows
+    (attempt / "evaluation/external-run.json").write_text(json.dumps(record))
+    evidence = cast(Any, SimpleNamespace(path=attempt, metrics_path=attempt / "metrics.jsonl"))
+    _require_trial_evidence(evidence, external_fingerprint=fingerprint)
+
+
 def test_volume_file_has_one_winner_under_concurrent_publication(volume):
     root, client = volume
 
