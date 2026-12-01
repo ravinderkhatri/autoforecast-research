@@ -23,6 +23,7 @@ import gc
 import pathlib
 
 import lightgbm as lgb
+from mlops._safe_files import publish_bytes
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
@@ -426,8 +427,9 @@ def _write_checkpoint(
         raise ValueError(f"checkpoint directory must be absent or empty: {target}")
     target.mkdir(parents=True, exist_ok=True)
     occurrence, size = models
-    occurrence.save_model(str(target / "occurrence.txt"))
-    size.save_model(str(target / "positive_size.txt"))
+    # LightGBM's file writer appends categorical metadata, which volumes do not support.
+    publish_bytes(target, "occurrence.txt", occurrence.model_to_string().encode("utf-8"))
+    publish_bytes(target, "positive_size.txt", size.model_to_string().encode("utf-8"))
 
 
 def _predict(

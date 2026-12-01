@@ -238,3 +238,68 @@ def test_shallow_export_keeps_model_product_unchanged(tmp_path):
                       tmp_path / "forecast", spark())
     rows = sorted(pq.read_table(result.path).to_pylist(), key=lambda row: row["date"])
     assert [row["yhat"] for row in rows] == [-2., -6.7e-15]
+
+
+@pytest.mark.parametrize("existing_directory", [False, True])
+def test_checkpoint_roundtrip_without_append(tmp_path, monkeypatch, existing_directory):
+    """Both real model files retain their bytes and predictions on append-free storage."""
+    import builtins
+    import errno
+
+    import lightgbm as lgb
+    import numpy as np
+    import pandas as pd
+
+    from autoforecast.adapters.shallow import _write_checkpoint
+
+    frame = pd.DataFrame({"quantity": np.arange(60, dtype=float),
+                          "group": pd.Categorical(["a", "b", "c"] * 20)})
+    parameters = {"verbosity": -1, "num_threads": 1, "min_data_in_leaf": 2,
+                  "min_data_in_bin": 1, "seed": 42}
+    models = tuple(lgb.train(
+        {**parameters, "objective": objective}, lgb.Dataset(frame, label=labels),
+        num_boost_round=4,
+    ) for objective, labels in (
+        ("binary", (frame.quantity % 3 == 0).astype(int)),
+        ("tweedie", frame.quantity + 1),
+    ))
+    names = ("occurrence.txt", "positive_size.txt")
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    for model, name in zip(models, names, strict=True):
+        model.save_model(reference / name)
+    target = tmp_path / "checkpoint"
+    if existing_directory:
+        target.mkdir()
+    original_open = builtins.open
+
+    def refuse_destination_append(file, mode="r", *args, **kwargs):
+        if "a" in mode and pathlib.Path(file).is_relative_to(target):
+            raise OSError(errno.ESPIPE, "Illegal seek")
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", refuse_destination_append)
+    _write_checkpoint(models, target)
+    assert sorted(path.name for path in target.iterdir()) == sorted(names)
+    for model, name in zip(models, names, strict=True):
+        assert (target / name).read_bytes() == (reference / name).read_bytes()
+        loaded = lgb.Booster(model_file=target / name)
+        assert loaded.pandas_categorical == model.pandas_categorical
+        np.testing.assert_array_equal(loaded.predict(frame), model.predict(frame))
+
+
+@pytest.mark.parametrize("existing_file", [False, True])
+def test_checkpoint_rejects_existing_contents(tmp_path, existing_file):
+    from autoforecast.adapters.shallow import _write_checkpoint
+
+    target = tmp_path / "checkpoint"
+    if existing_file:
+        target.write_bytes(b"retained")
+        retained = target
+    else:
+        target.mkdir()
+        retained = target / "occurrence.txt"
+        retained.write_bytes(b"retained")
+    with pytest.raises(ValueError, match="absent or empty"):
+        _write_checkpoint((None, None), target)
+    assert retained.read_bytes() == b"retained"
