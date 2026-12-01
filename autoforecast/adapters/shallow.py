@@ -23,7 +23,13 @@ import gc
 import pathlib
 
 import lightgbm as lgb
-from mlops._safe_files import publish_bytes
+from mlops._safe_files import (
+    create_directory,
+    is_regular_file,
+    path_exists,
+    publish_bytes,
+    snapshot_tree_types,
+)
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
@@ -423,9 +429,11 @@ def _write_checkpoint(
 ) -> None:
     """Persist both hurdle heads as an inference-only LightGBM artifact pair."""
     target = pathlib.Path(directory)
-    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+    if target.is_symlink() or (path_exists(target) and (
+        is_regular_file(target) or snapshot_tree_types(target)
+    )):
         raise ValueError(f"checkpoint directory must be absent or empty: {target}")
-    target.mkdir(parents=True, exist_ok=True)
+    create_directory(target, exist_ok=True)
     occurrence, size = models
     # LightGBM's file writer appends categorical metadata, which volumes do not support.
     publish_bytes(target, "occurrence.txt", occurrence.model_to_string().encode("utf-8"))

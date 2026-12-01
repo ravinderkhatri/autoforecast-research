@@ -21,6 +21,7 @@ from mlops import _volume_files
 from mlops._safe_files import (
     _platform_absolute,
     is_regular_file,
+    path_exists,
     read_path_bytes,
     read_regular_bytes,
     snapshot_tree_types,
@@ -774,7 +775,8 @@ def _fit_window(
             if not pathlib.Path(forecast.path).resolve().is_relative_to(work.resolve()):
                 raise HPOError("external forecasts must be saved beneath output_dir")
             model_source = work / "model"
-            if not model_source.is_dir() or not any(p.is_file() for p in model_source.rglob("*")):
+            if (not path_exists(model_source) or is_regular_file(model_source)
+                    or "file" not in snapshot_tree_types(model_source).values()):
                 raise HPOError("external trial requires saved model files beneath output_dir/model")
             model_sha = _retain_run_artifact_directory(
                 model_source, output / "model",
