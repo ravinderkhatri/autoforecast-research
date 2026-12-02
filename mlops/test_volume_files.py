@@ -118,6 +118,158 @@ def test_volume_publication_and_retry_read_native_bytes_despite_stale_mount(volu
     assert all(not overwrite for _, overwrite in client.requests)
 
 
+@pytest.mark.parametrize("member", [None, "occurrence.txt", "positive_size.txt", "other.txt"])
+def test_shallow_checkpoint_rejects_native_volume_contents(volume, member):
+    from autoforecast.adapters.shallow import _write_checkpoint
+
+    root, client = volume
+    target = root / "checkpoint"
+    target.mkdir()
+    retained = target if member is None else target / member
+    client.values[str(retained)] = b"retained"
+    assert list(target.iterdir()) == []
+    with pytest.raises(ValueError, match="absent or empty"):
+        _write_checkpoint(cast(Any, (None, None)), target)
+    assert client.values == {str(retained): b"retained"}
+    assert client.requests == []
+
+
+@pytest.mark.parametrize("model_output", ["valid", "missing", "empty", "file"])
+def test_shallow_fit_retains_native_volume_checkpoint_despite_stale_mount(
+    volume, monkeypatch, model_output,
+):
+    import autoforecast.study_tuning as module
+    import lightgbm as lgb
+    import numpy as np
+    from autoforecast.adapters.shallow import _write_checkpoint
+    from autoforecast.panel import Forecast, Panel
+
+    root, client = volume
+    frame = np.arange(40, dtype=float).reshape(20, 2)
+    models = cast(tuple[lgb.Booster, lgb.Booster], tuple(lgb.train(
+        {"objective": objective, "verbosity": -1, "num_threads": 1, "min_data_in_leaf": 2},
+        lgb.Dataset(frame, label=labels), num_boost_round=3,
+    ) for objective, labels in (
+        ("binary", np.arange(20) % 2), ("tweedie", np.arange(20) + 1),
+    )))
+    context = {"origin": "2024-01-31", "horizon": 7,
+               "evaluation_contract": {"study_id": "synthetic"}}
+    inputs = cast(module._WindowInput, SimpleNamespace(
+        panel=Panel(path=root / "training", series_col="id", time_col="date", target_col="y"),
+        mapping_path=root / "mapping", verify=lambda: context,
+    ))
+    spark = SimpleNamespace(read=SimpleNamespace(parquet=lambda _path: None))
+
+    def callback(request):
+        target = request.output_dir / "model"
+        if model_output == "valid":
+            _write_checkpoint(models, target)
+            assert list(target.iterdir()) == []  # API writes are invisible to the mount.
+        elif model_output == "empty":
+            target.mkdir()
+        elif model_output == "file":
+            _safe_files.publish_bytes(request.output_dir, "model", b"not a directory")
+        return module.FitPredictResult(
+            Forecast(adapter=request.model_id, path=request.output_dir / "forecasts",
+                     origin=request.origin, horizon=len(request.forecast_dates), n_series=1),
+            "lightgbm-hurdle-v1",
+        )
+
+    class ReachedForecastRetention(Exception):
+        pass
+
+    output = root / "output"
+
+    def check_retained_forecast(*_args, **_kwargs):
+        for name, model in zip(("occurrence.txt", "positive_size.txt"), models, strict=True):
+            payload = _safe_files.read_path_bytes(output / "model" / name)
+            assert payload == model.model_to_string().encode("utf-8")
+            loaded = lgb.Booster(model_str=payload.decode("utf-8"))
+            np.testing.assert_array_equal(loaded.predict(frame), model.predict(frame))
+        assert all(not overwrite for path, overwrite in client.requests if "/model/" in path)
+        raise ReachedForecastRetention
+
+    monkeypatch.setattr(module, "directory_digest", lambda *_args, **_kwargs: "forecast-sha")
+    monkeypatch.setattr(module, "snapshot_parquet_directory", check_retained_forecast)
+    expected = ReachedForecastRetention if model_output == "valid" else module.HPOError
+    with pytest.raises(expected, match=None if model_output == "valid" else "saved model files"):
+        module._fit_window(
+            spark, callback, inputs, output, model_id="shallow_global", model_parameters={},
+            training_parameters={}, seed=42, metrics=["mae"], breakdown="none",
+        )
+
+
+@pytest.mark.parametrize(("version", "file_window"), [(1, None), (2, None), (2, 0), (2, 1)])
+def test_hpo_requires_native_volume_model_files_despite_stale_mount(
+    volume, version, file_window,
+):
+    from autoforecast.hpo import HPOError, _require_trial_evidence
+
+    from provenance.lineage import directory_digest
+
+    root, client = volume
+    attempt = root / "attempt"
+    (attempt / "evaluation").mkdir(parents=True)
+    context = {"input": "frozen"}
+    fingerprint = hashlib.sha256((json.dumps(context, sort_keys=True) + "\n").encode()).hexdigest()
+    record = {"schema": f"autoforecast.external-trial.v{version}",
+              "test_metrics": "not_evaluated", "context": context}
+    windows = []
+    for index in range(version):
+        prefix = "" if version == 1 else f"windows/{index:04d}/"
+        model = attempt / prefix / "model"
+        forecast = attempt / prefix / "forecasts"
+        forecast.mkdir(parents=True)
+        if index == file_window:
+            client.values[str(model)] = b"not a directory"
+        else:
+            model.mkdir()
+            client.values[str(model / "model.txt")] = b"retained model"
+        client.values[str(forecast / "part.parquet")] = b"retained forecasts"
+        assert list(model.rglob("*")) == []
+        window = {"model_path": prefix + "model", "model_sha256": directory_digest(model),
+                  "forecast": {"path": prefix + "forecasts"},
+                  "forecast_sha256": directory_digest(forecast, suffixes=(".parquet",))}
+        windows.append(window)
+    if version == 1:
+        record.update(model_sha256=windows[0]["model_sha256"],
+                      forecast_sha256=windows[0]["forecast_sha256"])
+    else:
+        record["windows"] = windows
+    (attempt / "evaluation/external-run.json").write_text(json.dumps(record))
+    evidence = cast(Any, SimpleNamespace(path=attempt, metrics_path=attempt / "metrics.jsonl"))
+    if file_window is None:
+        _require_trial_evidence(evidence, external_fingerprint=fingerprint)
+    else:
+        with pytest.raises(HPOError, match="each external window needs a saved model"):
+            _require_trial_evidence(evidence, external_fingerprint=fingerprint)
+
+
+@pytest.mark.parametrize("name", ["model", "checkpoints"])
+@pytest.mark.parametrize("state", ["absent", "empty", "file", "populated"])
+def test_native_hpo_model_evidence_requires_files_inside_a_directory(volume, name, state):
+    from autoforecast.hpo import HPOError, _require_trial_evidence
+
+    root, client = volume
+    attempt = root / "attempt"
+    (attempt / "evaluation").mkdir(parents=True)
+    (attempt / "evaluation/governed-run.json").write_text("{}")
+    target = attempt / name
+    if state in {"empty", "populated"}:
+        target.mkdir()
+    if state == "populated":
+        client.values[str(target / "model.bin")] = b"retained model"
+    elif state == "file":
+        client.values[str(target)] = b"not a directory"
+    assert list(target.rglob("*")) == []
+    evidence = cast(Any, SimpleNamespace(path=attempt, metrics_path=attempt / "metrics.jsonl"))
+    if state == "populated":
+        _require_trial_evidence(evidence)
+    else:
+        with pytest.raises(HPOError, match="saved model or checkpoint"):
+            _require_trial_evidence(evidence)
+
+
 def test_volume_file_has_one_winner_under_concurrent_publication(volume):
     root, client = volume
 
