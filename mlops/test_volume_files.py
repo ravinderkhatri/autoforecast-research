@@ -236,6 +236,31 @@ def test_hpo_requires_native_volume_model_files_despite_stale_mount(volume, vers
     _require_trial_evidence(evidence, external_fingerprint=fingerprint)
 
 
+@pytest.mark.parametrize("name", ["model", "checkpoints"])
+@pytest.mark.parametrize("state", ["absent", "empty", "file", "populated"])
+def test_native_hpo_model_evidence_requires_files_inside_a_directory(volume, name, state):
+    from autoforecast.hpo import HPOError, _require_trial_evidence
+
+    root, client = volume
+    attempt = root / "attempt"
+    (attempt / "evaluation").mkdir(parents=True)
+    (attempt / "evaluation/governed-run.json").write_text("{}")
+    target = attempt / name
+    if state in {"empty", "populated"}:
+        target.mkdir()
+    if state == "populated":
+        client.values[str(target / "model.bin")] = b"retained model"
+    elif state == "file":
+        client.values[str(target)] = b"not a directory"
+    assert list(target.rglob("*")) == []
+    evidence = cast(Any, SimpleNamespace(path=attempt, metrics_path=attempt / "metrics.jsonl"))
+    if state == "populated":
+        _require_trial_evidence(evidence)
+    else:
+        with pytest.raises(HPOError, match="saved model or checkpoint"):
+            _require_trial_evidence(evidence)
+
+
 def test_volume_file_has_one_winner_under_concurrent_publication(volume):
     root, client = volume
 

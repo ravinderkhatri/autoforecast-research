@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
 from mlops import _volume_files
-from mlops._safe_files import path_exists, snapshot_tree_types
+from mlops._safe_files import is_regular_file, path_exists, snapshot_tree_types
 
 from autoforecast._exact_json import load_exact_json
 from autoforecast._exact_yaml import ExactYAMLError, loads_exact_yaml
@@ -480,7 +480,8 @@ def _require_trial_evidence(
             directories.append(model)
         artifact_directories = tuple(directories)
     if not any("file" in snapshot_tree_types(directory).values()
-               for directory in artifact_directories if path_exists(directory)):
+               for directory in artifact_directories
+               if path_exists(directory) and not is_regular_file(directory)):
         raise HPOError("completed HPO trial needs a saved model or checkpoint")
 
 
