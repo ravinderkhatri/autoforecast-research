@@ -468,7 +468,7 @@ def _require_trial_evidence(
             model = attempt.path / relative
             if directory_digest(model) != window["model_sha256"]:
                 raise HPOError("external window model changed")
-            if "file" not in snapshot_tree_types(model).values():
+            if is_regular_file(model) or "file" not in snapshot_tree_types(model).values():
                 raise HPOError("each external window needs a saved model")
             forecast = pathlib.PurePosixPath(window["forecast"]["path"])
             if forecast.is_absolute() or ".." in forecast.parts:

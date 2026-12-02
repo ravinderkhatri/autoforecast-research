@@ -199,9 +199,11 @@ def test_shallow_fit_retains_native_volume_checkpoint_despite_stale_mount(
         )
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_hpo_requires_native_volume_model_files_despite_stale_mount(volume, version):
-    from autoforecast.hpo import _require_trial_evidence
+@pytest.mark.parametrize(("version", "file_window"), [(1, None), (2, None), (2, 0), (2, 1)])
+def test_hpo_requires_native_volume_model_files_despite_stale_mount(
+    volume, version, file_window,
+):
+    from autoforecast.hpo import HPOError, _require_trial_evidence
 
     from provenance.lineage import directory_digest
 
@@ -217,9 +219,12 @@ def test_hpo_requires_native_volume_model_files_despite_stale_mount(volume, vers
         prefix = "" if version == 1 else f"windows/{index:04d}/"
         model = attempt / prefix / "model"
         forecast = attempt / prefix / "forecasts"
-        model.mkdir(parents=True)
-        forecast.mkdir()
-        client.values[str(model / "model.txt")] = b"retained model"
+        forecast.mkdir(parents=True)
+        if index == file_window:
+            client.values[str(model)] = b"not a directory"
+        else:
+            model.mkdir()
+            client.values[str(model / "model.txt")] = b"retained model"
         client.values[str(forecast / "part.parquet")] = b"retained forecasts"
         assert list(model.rglob("*")) == []
         window = {"model_path": prefix + "model", "model_sha256": directory_digest(model),
@@ -233,7 +238,11 @@ def test_hpo_requires_native_volume_model_files_despite_stale_mount(volume, vers
         record["windows"] = windows
     (attempt / "evaluation/external-run.json").write_text(json.dumps(record))
     evidence = cast(Any, SimpleNamespace(path=attempt, metrics_path=attempt / "metrics.jsonl"))
-    _require_trial_evidence(evidence, external_fingerprint=fingerprint)
+    if file_window is None:
+        _require_trial_evidence(evidence, external_fingerprint=fingerprint)
+    else:
+        with pytest.raises(HPOError, match="each external window needs a saved model"):
+            _require_trial_evidence(evidence, external_fingerprint=fingerprint)
 
 
 @pytest.mark.parametrize("name", ["model", "checkpoints"])
